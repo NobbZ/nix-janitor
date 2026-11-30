@@ -20,10 +20,16 @@
         inputs',
         pkgs,
         system,
+        lib,
         ...
       }: let
         pkgsWithOverlays = inputs.nixpkgs.legacyPackages.${system}.extend inputs.rust-overlay.overlays.default;
-        rustVersion = "1.75.0";
+        rustVersion = lib.pipe ./rust-toolchain [
+          builtins.readFile
+          builtins.fromTOML
+          (builtins.getAttr "toolchain")
+          (builtins.getAttr "channel")
+        ];
         rust = pkgs.rust-bin.stable.${rustVersion}.default;
 
         rustc = rust;
