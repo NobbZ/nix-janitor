@@ -128,8 +128,8 @@ async fn perform_gc(verbose: bool) -> Result<()> {
     };
 
     if !status.success() {
-        tracing::warn!(code = status.code(), "nix-store --gc failed");
-    };
+        return Err(eyre::eyre!("nix-store --gc failed: {status}"));
+    }
 
     tracing::info!("nix-store --gc completed successfully");
 

@@ -25,6 +25,8 @@ _nothing_
 
 ### Fixed
 
+- Report a failed `nix-store --gc` as an error with a non-zero exit code instead
+  of logging success afterwards
 - Recognize `nix-store --gc` output from both old and new Nix versions, which
   changed the hard-linking note wording in 2.33 and path quoting in 2.34
 
