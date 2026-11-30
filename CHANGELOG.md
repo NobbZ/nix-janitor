@@ -13,7 +13,7 @@ _nothing_
 
 ### Changed
 
-_nothing_
+- Unhandled `nix-store --gc` output is now logged at debug level with clearer wording
 
 ### Deprecated
 
@@ -25,7 +25,8 @@ _nothing_
 
 ### Fixed
 
-_nothing_
+- Recognize `nix-store --gc` output from both old and new Nix versions, which
+  changed the hard-linking note wording in 2.33 and path quoting in 2.34
 
 ### Security
 

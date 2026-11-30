@@ -136,56 +136,91 @@ async fn perform_gc(verbose: bool) -> Result<()> {
     Ok(())
 }
 
+/// Nix used to quote paths with single quotes, while Nix >= 2.34 uses double
+/// quotes (via `PathFmt`). Strip either style so old and new output parse the
+/// same way.
+fn unquote(s: &str) -> &str {
+    let quotes = &['\'', '"'][..];
+    s.strip_prefix(quotes)
+        .and_then(|s| s.strip_suffix(quotes))
+        .unwrap_or(s)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GcEvent<'a> {
+    WaitingForLock,
+    FindingRoots,
+    DeletingGarbage,
+    DeletingUnusedLinks,
+    HardLinkingSaves(&'a str),
+    DeletingPath(&'a str),
+    RemovingStaleRootsFile(&'a str),
+    RemovingStaleLink { auto_root: &'a str, target: &'a str },
+    DeletingHardlink(&'a str),
+}
+
+/// Classifies a line of `nix-store --gc` stderr. Unknown lines yield `None`.
+fn parse_stderr_line(line: &str) -> Option<GcEvent<'_>> {
+    if line == "waiting for the big garbage collector lock..." {
+        Some(GcEvent::WaitingForLock)
+    } else if line == "finding garbage collector roots..." {
+        Some(GcEvent::FindingRoots)
+    } else if line == "deleting garbage..." {
+        Some(GcEvent::DeletingGarbage)
+    } else if line == "deleting unused links..." {
+        Some(GcEvent::DeletingUnusedLinks)
+    } else if let Some(saved) = line
+        // Nix < 2.33
+        .strip_prefix("note: currently hard linking saves ")
+        // Nix >= 2.33
+        .or_else(|| line.strip_prefix("note: hard linking is currently saving "))
+    {
+        Some(GcEvent::HardLinkingSaves(saved))
+    } else if let Some(rest) = line
+        // Nix quotes the path with `'` before 2.34 and with `"` afterwards, so
+        // match the unquoted prefix and let `unquote` handle the actual quoting.
+        .strip_prefix("deleting unused link ")
+    {
+        Some(GcEvent::DeletingHardlink(unquote(rest)))
+    } else if let Some(rest) = line.strip_prefix("removing stale temporary roots file ") {
+        Some(GcEvent::RemovingStaleRootsFile(unquote(rest)))
+    } else if let Some(rest) = line.strip_prefix("removing stale link from ") {
+        // Nix < 2.34: `removing stale link from '<auto root>' to '<target>'`
+        // Nix >= 2.34: `removing stale link from "<auto root>" to "<target>"`
+        let (auto_root, target) = rest.split_once(" to ")?;
+        Some(GcEvent::RemovingStaleLink {
+            auto_root: unquote(auto_root),
+            target: unquote(target),
+        })
+    } else {
+        line.strip_prefix("deleting ")
+            .map(|rest| GcEvent::DeletingPath(unquote(rest)))
+    }
+}
+
 fn process_stderr_line(maybe_line: Result<Option<String>, io::Error>) -> Result<()> {
-    if let Some(line) = maybe_line? {
-        if line == "waiting for the big garbage collector lock..." {
-            tracing::debug!("waiting for the big garbage collector lock");
-        } else if line == "finding garbage collector roots..." {
-            tracing::debug!("finding garbage collector roots");
-        } else if line == "deleting garbage..." {
-            tracing::info!("start deleting garbage");
-        } else if line == "deleting unused links..." {
-            tracing::info!("deleting unused links");
-        } else if line.starts_with("note: currently hard linking saves") {
-            let saved = line
-                .strip_prefix("note: currently hard linking saves ")
-                .unwrap();
-            tracing::info!(%saved, "hard linking saves");
-        } else if line.starts_with("deleting '") {
-            let path = line
-                .strip_prefix("deleting '")
-                .unwrap()
-                .strip_suffix('\'')
-                .unwrap();
-            tracing::debug!(%path, "deleting path");
-        } else if line.starts_with("removing stale temporary roots file '") {
-            let path = line
-                .strip_prefix("removing stale temporary roots file '")
-                .unwrap()
-                .strip_suffix('\'')
-                .unwrap();
-            tracing::debug!(%path, "removing stale temporary roots file");
-        } else if line.starts_with("removing stale link from '") {
-            let line = line
-                .strip_prefix("removing stale link from '")
-                .unwrap()
-                .strip_suffix('\'')
-                .unwrap();
-            let paths = line.split("' to '").collect::<Vec<_>>();
-            let auto_root = paths[0];
-            let target = paths[1];
-            tracing::debug!(%auto_root, %target, "removing stale link");
-        } else if line.starts_with("deleting unused link '") {
-            let path = line
-                .strip_prefix("deleting unused link '")
-                .unwrap()
-                .strip_suffix('\'')
-                .unwrap();
-            tracing::debug!(%path, "deleting hardlink");
-        } else {
-            tracing::warn!(stderr = %line, "unrecognized output from nix-store --gc");
-        };
+    let Some(line) = maybe_line? else {
+        return Ok(());
     };
+
+    match parse_stderr_line(&line) {
+        Some(GcEvent::WaitingForLock) => {
+            tracing::debug!("waiting for the big garbage collector lock")
+        }
+        Some(GcEvent::FindingRoots) => tracing::debug!("finding garbage collector roots"),
+        Some(GcEvent::DeletingGarbage) => tracing::info!("start deleting garbage"),
+        Some(GcEvent::DeletingUnusedLinks) => tracing::info!("deleting unused links"),
+        Some(GcEvent::HardLinkingSaves(saved)) => tracing::info!(%saved, "hard linking saves"),
+        Some(GcEvent::DeletingPath(path)) => tracing::debug!(%path, "deleting path"),
+        Some(GcEvent::RemovingStaleRootsFile(path)) => {
+            tracing::debug!(%path, "removing stale temporary roots file")
+        }
+        Some(GcEvent::RemovingStaleLink { auto_root, target }) => {
+            tracing::debug!(%auto_root, %target, "removing stale link")
+        }
+        Some(GcEvent::DeletingHardlink(path)) => tracing::debug!(%path, "deleting hardlink"),
+        None => tracing::debug!(stderr = %line, "ignoring unhandled nix-store --gc line"),
+    }
 
     Ok(())
 }
@@ -198,7 +233,7 @@ fn process_stdout_line(maybe_line: Result<Option<String>, io::Error>) -> Result<
                 tracing::info!(%deleted, %freed, "completed collection");
             }
             _ => {
-                tracing::warn!(stdout = %line, "unrecognized output from nix-store --gc");
+                tracing::debug!(stdout = %line, "ignoring unhandled nix-store --gc line");
             }
         }
     };
@@ -297,4 +332,53 @@ async fn run_delete(job: impl Future<Output = Result<Job<GenerationSet>>>) -> Re
     tracing::info!(?path, ?ids, "deleted generations");
 
     Ok(job.set_data(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::hard_linking(
+        "note: currently hard linking saves 24.2 GiB",
+        "note: hard linking is currently saving 24.2 GiB",
+        GcEvent::HardLinkingSaves("24.2 GiB")
+    )]
+    #[case::unused_link(
+        "deleting unused link '/nix/store/.links/abc'",
+        "deleting unused link \"/nix/store/.links/abc\"",
+        GcEvent::DeletingHardlink("/nix/store/.links/abc")
+    )]
+    #[case::deleting_path(
+        "deleting '/nix/store/abc-foo'",
+        "deleting \"/nix/store/abc-foo\"",
+        GcEvent::DeletingPath("/nix/store/abc-foo")
+    )]
+    #[case::stale_roots_file(
+        "removing stale temporary roots file '/nix/var/nix/temproots/1'",
+        "removing stale temporary roots file \"/nix/var/nix/temproots/1\"",
+        GcEvent::RemovingStaleRootsFile("/nix/var/nix/temproots/1")
+    )]
+    #[case::stale_link(
+        "removing stale link from '/nix/var/nix/gcroots/auto/abc' to '/home/user/result'",
+        "removing stale link from \"/nix/var/nix/gcroots/auto/abc\" to \"/home/user/result\"",
+        GcEvent::RemovingStaleLink {
+            auto_root: "/nix/var/nix/gcroots/auto/abc",
+            target: "/home/user/result",
+        },
+    )]
+    fn old_and_new_nix_stderr_lines_parse_the_same(
+        #[case] old: &str,
+        #[case] new: &str,
+        #[case] expected: GcEvent<'_>,
+    ) {
+        assert_eq!(parse_stderr_line(old), Some(expected.clone()), "{old}");
+        assert_eq!(parse_stderr_line(new), Some(expected), "{new}");
+    }
+
+    #[test]
+    fn unhandled_stderr_lines_are_ignored() {
+        assert_eq!(parse_stderr_line("some future nix message"), None);
+    }
 }
