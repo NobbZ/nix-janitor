@@ -1,36 +1,14 @@
-use std::{
-    fmt,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-};
+use std::path::{Path, PathBuf};
 
-use eyre::Result;
-use uzers::{Users, UsersCache};
-
-use crate::user;
+use uzers::{os::unix::UserExt, User};
 
 /// Represents a Nix profile path.
 ///
 /// This wraps a [std::path::PathBuf] to provide a named type.
-pub struct Profile<U>(PathBuf, Arc<Mutex<U>>)
-where
-    U: Users;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Profile(PathBuf);
 
-#[cfg(not(tarpaulin_include))]
-impl<U> fmt::Debug for Profile<U>
-where
-    U: Users,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Profile")
-            .field(&self.0)
-            .field(&format_args!("_"))
-            .finish()
-    }
-}
-
-#[cfg(not(tarpaulin_include))]
-impl Profile<UsersCache> {
+impl Profile {
     /// Creates a new Profile from the given path.
     ///
     /// # Arguments
@@ -45,70 +23,45 @@ impl Profile<UsersCache> {
     /// let profile = Profile::new("/foo/bar");
     /// ```
     pub fn new<P: Into<PathBuf>>(path: P) -> Self {
-        Self(path.into(), Arc::new(Mutex::new(UsersCache::new())))
+        Self(path.into())
     }
 
-    /// Returns all default profile paths for the current user.
-    ///
-    /// This discovers the Nix profile paths by detecting if running as root/sudo,
-    /// and expanding environment variables.
+    /// Returns the per-user profile of the given user.
     ///
     /// # Examples
     ///
     /// ```
+    /// # use uzers::mock::User;
     /// use janitor::Profile;
-    /// let profiles = Profile::all();
+    ///
+    /// let user = User::new(1000, "alice", 1000);
+    /// let profile = Profile::for_user(&user);
+    /// assert_eq!(profile.as_ref(), std::path::Path::new("/nix/var/nix/profiles/per-user/alice/profile"));
     /// ```
-    pub fn all() -> Vec<Self> {
-        let users = Arc::new(Mutex::new(UsersCache::new()));
+    pub fn for_user(user: &User) -> Self {
+        Self(PathBuf::from(format!(
+            "/nix/var/nix/profiles/per-user/{}/profile",
+            user.name().to_string_lossy()
+        )))
+    }
 
-        Self::all_with_users(users)
+    /// Returns the home-manager profile of the given user, if it exists.
+    pub fn home_manager(user: &User) -> Self {
+        Self(
+            user.home_dir()
+                .join(".local/state/nix/profiles/home-manager"),
+        )
+    }
+
+    /// Returns the system profile.
+    pub fn system() -> Self {
+        Self(PathBuf::from("/nix/var/nix/profiles/system"))
     }
 }
 
-impl<U> Profile<U>
-where
-    U: Users,
-{
-    fn all_with_users(users: Arc<Mutex<U>>) -> Vec<Self> {
-        let ctx = |s: &str| context(s, users.clone());
-
-        let mut paths = vec![
-            "/nix/var/nix/profiles/per-user/$USER/profile",
-            "/home/$USER/.local/state/nix/profiles/home-manager",
-        ];
-
-        if user::is_root(users.clone()) {
-            paths.push("/nix/var/nix/profiles/system");
-        }
-
-        paths
-            .iter()
-            .map(|p| -> Result<_> { Ok(shellexpand::env_with_context(p, ctx).unwrap()) })
-            .map(|p| -> Result<_> { Ok(PathBuf::from(p?.to_string())) })
-            .filter_map(|pr| pr.ok())
-            // .filter(|p| p.exists())
-            .map(|p| Self(p, users.clone()))
-            .collect::<Vec<_>>()
-    }
-}
-
-impl<U> AsRef<Path> for Profile<U>
-where
-    U: Users,
-{
+impl AsRef<Path> for Profile {
     fn as_ref(&self) -> &Path {
         &self.0
-    }
-}
-
-fn context<U>(s: &str, users: Arc<Mutex<U>>) -> Result<Option<String>>
-where
-    U: Users,
-{
-    match s {
-        "USER" => Ok(user::get_real_username(users.clone())),
-        v => Err(eyre::eyre!("unknown variable: {v}")),
     }
 }
 
@@ -116,44 +69,59 @@ where
 mod test {
     use super::*;
 
-    use proptest::prelude::*;
-    use temp_env::with_vars;
-    use uzers::mock::MockUsers;
+    use uzers::mock::User;
 
-    proptest! {
-        #[test]
-        fn new(path in "(/[a-z]+)+") {
-            let path = PathBuf::from(&path);
-            let profile = Profile::new(&path);
-            prop_assert_eq!(profile.0, path);
-        }
+    #[test]
+    fn new() {
+        let path = PathBuf::from("/some/profile");
+        let profile = Profile::new(&path);
 
-        #[test]
-        fn test_being_regular_user(uid in 1u32..20_000, username in "[a-z]+") {
-            let users = Arc::new(Mutex::new(MockUsers::with_current_uid(uid)));
+        assert_eq!(profile.as_ref(), path);
+    }
 
-            let profiles = with_vars([("USER", Some(&username))], || Profile::all_with_users(users.clone()));
+    #[test]
+    fn for_user_profile() {
+        let user = User::new(1000, "alice", 1000);
 
-            let paths = profiles.iter().map(|p| PathBuf::from(p.as_ref())).collect::<Vec<_>>();
+        let profile = Profile::for_user(&user);
 
-            let user_profile = PathBuf::from(format!("/nix/var/nix/profiles/per-user/{}/profile", username));
-            let home_profile = PathBuf::from(format!("/home/{}/.local/state/nix/profiles/home-manager", username));
+        assert_eq!(
+            profile.as_ref(),
+            Path::new("/nix/var/nix/profiles/per-user/alice/profile")
+        );
+    }
 
-            prop_assert_eq!(paths, vec![user_profile, home_profile]);
-        }
+    #[test]
+    fn home_manager_profile() {
+        let mut user = User::new(1000, "alice", 1000);
+        user = user.with_home_dir("/home/alice");
 
-        #[test]
-        fn test_being_sudo_user(username in "[a-z]+") {
-            let users = Arc::new(Mutex::new(MockUsers::with_current_uid(0)));
+        let profile = Profile::home_manager(&user);
 
-            let profiles = with_vars([("SUDO_USER", Some(&username)), ("USER", Some(&"root".to_owned()))], || Profile::all_with_users(users.clone()));
+        assert_eq!(
+            profile.as_ref(),
+            Path::new("/home/alice/.local/state/nix/profiles/home-manager")
+        );
+    }
 
-            let paths = profiles.iter().map(|p| PathBuf::from(p.as_ref())).collect::<Vec<_>>();
+    #[test]
+    fn home_manager_profile_root() {
+        let mut user = User::new(0, "root", 0);
+        user = user.with_home_dir("/root");
 
-            let user_profile = PathBuf::from(format!("/nix/var/nix/profiles/per-user/{}/profile", username));
-            let home_profile = PathBuf::from(format!("/home/{}/.local/state/nix/profiles/home-manager", username));
+        let profile = Profile::home_manager(&user);
 
-            prop_assert_eq!(paths, vec![user_profile, home_profile, PathBuf::from("/nix/var/nix/profiles/system")]);
-        }
+        assert_eq!(
+            profile.as_ref(),
+            Path::new("/root/.local/state/nix/profiles/home-manager")
+        );
+    }
+
+    #[test]
+    fn system_profile() {
+        assert_eq!(
+            Profile::system().as_ref(),
+            Path::new("/nix/var/nix/profiles/system")
+        );
     }
 }
