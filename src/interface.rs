@@ -48,6 +48,18 @@ pub struct NJParser {
     #[clap(long, conflicts_with = "dry_run")]
     pub gc: bool,
 
+    /// Also clean the home-manager profile(s) of the selected user(s)
+    #[clap(long)]
+    pub home_manager: bool,
+
+    /// Also clean the system profile (requires root unless --dry-run is used)
+    #[clap(long)]
+    pub system: bool,
+
+    /// Clean the profile(s) of this user instead of the invoking user (repeatable)
+    #[clap(long, value_name = "NAME")]
+    pub user: Vec<String>,
+
     /// Generate shell completions
     #[clap(long)]
     pub completions: Option<Shell>,
@@ -96,6 +108,26 @@ mod tests {
         assert_eq!(args.verbosity, 0);
         assert_eq!(args.quiet, false);
         assert_eq!(args.gc, false);
+        assert_eq!(args.home_manager, false);
+        assert_eq!(args.system, false);
+        assert!(args.user.is_empty());
+    }
+
+    #[test]
+    fn test_profile_selection_args() {
+        let args = NJParser::parse_from([
+            "janitor",
+            "--home-manager",
+            "--system",
+            "--user",
+            "alice",
+            "--user",
+            "bob",
+        ]);
+
+        assert!(args.home_manager);
+        assert!(args.system);
+        assert_eq!(args.user, vec!["alice".to_owned(), "bob".to_owned()]);
     }
 
     #[rstest]

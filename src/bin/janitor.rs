@@ -13,8 +13,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 use tracing_subscriber::FmtSubscriber;
+use uzers::UsersCache;
 
-use janitor::{interface::NJParser, option, Generation, GenerationSet, Job, Profile};
+use janitor::{interface::NJParser, option, Generation, GenerationSet, Job, Selection};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -41,7 +42,14 @@ async fn main() -> Result<()> {
         );
     }
 
-    let profile_paths = Profile::all();
+    let selection = Selection {
+        users: args.user.clone(),
+        home_manager: args.home_manager,
+        system: args.system,
+        dry_run: args.dry_run,
+    };
+    let profile_paths = selection.resolve(&UsersCache::new())?;
+    tracing::debug!(?selection, ?profile_paths, "resolved profile selection");
 
     // Configure thresholds and "print welcome"
     let now = Utc::now().naive_utc();

@@ -9,10 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-_nothing_
+- ([#44]) `--home-manager` to also clean the selected users' home-manager
+  profiles
+- ([#66]) `--system` to also clean the system profile
+- ([#44]) `--user <NAME>` to clean another user's profiles instead of the
+  invoking user's, repeatable for multiple users
+- `Selection` to resolve the requested profile set, exported by the library
+
+[#44]: https://github.com/NobbZ/nix-janitor/issues/44
+[#66]: https://github.com/NobbZ/nix-janitor/issues/66
 
 ### Changed
 
+- ([#44], [#66]) `janitor` now only cleans the invoking user's per-user profile
+  by default. Use `--home-manager` and/or `--system` to additionally clean
+  those profiles.
+- ([#44]) Running as root or via `sudo` is now handled identically: `SUDO_USER`
+  is ignored and root is treated as root. Use `--user` to target other users.
+- Home directories are resolved through the user database instead of assuming
+  `/home/$USER`, so profiles in custom homes (including `/root`) are found.
 - Unhandled `nix-store --gc` output is now logged at debug level with clearer wording
 
 ### Deprecated
@@ -21,14 +36,26 @@ _nothing_
 
 ### Removed
 
-_nothing_
+- `Profile::all()` and the `Profile<U>` generic were removed in favor of
+  `Profile::for_user`, `Profile::home_manager`, `Profile::system` and
+  `Selection`.
 
 ### Fixed
 
+- ([#44]) `sudo janitor` no longer cleans the invoking user's profiles. Cleaning
+  them again requires `--user "$SUDO_USER"` explicitly.
 - Report a failed `nix-store --gc` as an error with a non-zero exit code instead
   of logging success afterwards
 - Recognize `nix-store --gc` output from both old and new Nix versions, which
   changed the hard-linking note wording in 2.33 and path quoting in 2.34
+
+### Migration
+
+- `janitor` → `janitor --home-manager` to keep cleaning the home-manager profile
+- `sudo janitor` → `sudo janitor --system --home-manager --user "$SUDO_USER"`
+  to keep the previous behaviour
+- Root installations that relied on the implicit system profile cleanup need
+  `--system`, for example `sudo janitor --system --gc`
 
 ### Security
 
